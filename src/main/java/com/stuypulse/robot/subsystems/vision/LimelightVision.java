@@ -233,40 +233,49 @@ public class LimelightVision extends SubsystemBase {
         return debouncedHasData.get();
     }
 
-    private Optional<Pose3d> getFuelFieldPose(
-            Pose3d currentRobotPose, Transform3d robotToCamera, double yawRad, double pitchRad, double targetID) {
-        SmartDashboard.putNumber("Vision/Fuel Yaw", Units.radiansToDegrees(yawRad));
-        SmartDashboard.putNumber("Vision/Fuel Pitch", Units.radiansToDegrees(pitchRad));
-
+    /**
+     * Gets the field relative object pose. ASSUMES THE CAMERA IS NOT ROLLED!
+     * @param currentRobotPose  Current robot pose
+     * @param robotToCamera     The camera's position relative to the robot's pose
+     * @param yawRad            The yaw of the target object, check if this needs to be negative
+     * @param pitchRad          The pitch of the target object, check if this needs to be negative
+     * @param targetID          The class of object you are dealing with
+     * @param targetHeight      The target's height, in meters
+     * @return                  A field-relative object pose, if one can be calculated
+     */
+    private Optional<Pose3d> getObjectFieldPose(
+            Pose3d currentRobotPose, Transform3d robotToCamera, double yawRad, double pitchRad, double targetHeight, double targetID) {
         final double cameraPitchRad = -robotToCamera.getRotation().getY(); // negative
 
-        final double distance = PhotonUtils.calculateDistanceToTargetMeters(
-                robotToCamera.getZ(),
-                Settings.Vision.FUEL_RADIUS_M,
-                cameraPitchRad,
-                pitchRad);
+        // distance * sin(camera pitch + target pitch) = height of cam - height of obj, therefore:
+        final double distance = (robotToCamera.getZ() - targetHeight) / Math.sin(cameraPitchRad + pitchRad);
 
         SmartDashboard.putNumber("Vision/target_" + targetID + "_distance_m", distance);
         if (distance <= 0 || Double.isNaN(distance)) {
             return Optional.empty();
         }
 
-        final Translation3d camToPiece = new Translation3d(
-                PhotonUtils.estimateCameraToTargetTranslation(distance, new Rotation2d(yawRad)));
+        // Ray w/ horizontal length of 1, to be normalized later
+        final Translation3d arbirtraryRay = new Translation3d(1.0, -Math.tan(yawRad), Math.tan(pitchRad));
+        // Normalize the ray and multiply it by the distance
+        final Translation3d camToPieceRay = arbirtraryRay.times(distance / arbirtraryRay.getNorm());
 
-        final Pose3d fieldToCamera = currentRobotPose.transformBy(robotToCamera);
-        final Pose3d fieldToPiece = fieldToCamera.transformBy(
-                new Transform3d(camToPiece, new Rotation3d()));
+        // Obtain camera pose
+        final Pose3d cameraPose = currentRobotPose.transformBy(robotToCamera);
 
-        return Optional.of(fieldToPiece);
+        // Obtain the field relative camera to object vector
+        final Translation3d fieldRelCameraToObject = camToPieceRay.rotateBy(cameraPose.getRotation());
+        final Pose3d fieldRelObjPose = cameraPose.plus(new Transform3d(fieldRelCameraToObject, new Rotation3d()));
+
+        return Optional.of(fieldRelObjPose);
     }
 
-    private Optional<Pose3d> getFuelFieldPose(
-            Pose3d currentRobotPose, Transform3d robotToCamera, double yawRad, double pitchRad, double targetAreaPercent, double targetID) {
+    private Optional<Pose3d> getObjectFieldPose(
+            Pose3d currentRobotPose, Transform3d robotToCamera, double yawRad, double pitchRad, double targetHeight, double targetID, double targetAreaPercent) {
         SmartDashboard.putNumber("Vision/Fuel Yaw", Units.radiansToDegrees(yawRad));
         SmartDashboard.putNumber("Vision/Fuel Pitch", Units.radiansToDegrees(pitchRad));
 
-        final double distance = Settings.Vision.TARGETAREA_SCALAR/Math.sqrt(targetAreaPercent) + Settings.Vision.FUEL_RADIUS_M;
+        final double distance = Settings.Vision.TARGETAREA_SCALAR/Math.sqrt(targetAreaPercent) + targetHeight;
 
         SmartDashboard.putNumber("Vision/target_" + targetID + "_distance_m", distance);
         if (distance <= 0 || Double.isNaN(distance)) {
@@ -346,11 +355,13 @@ public class LimelightVision extends SubsystemBase {
                             Transform3d currentCamLocation = new Transform3d(currentCam.getLocation().getTranslation(), currentCam.getLocation().getRotation());
                             
                             Optional<Pose3d> fieldToObj = 
-                                getFuelFieldPose(new Pose3d(robotPose2d), currentCamLocation, 
-                                Units.degreesToRadians(-obj.tx), 
-                                Units.degreesToRadians(obj.ty), 
-                                obj.ta * 100.0,
-                                obj.classID);
+                                getObjectFieldPose(
+                                    new Pose3d(robotPose2d), 
+                                    currentCamLocation, 
+                                    Units.degreesToRadians(-obj.tx), 
+                                    Units.degreesToRadians(obj.ty), 
+                                    Settings.Vision.FUEL_RADIUS_M,
+                                    obj.classID);
 
                             if(fieldToObj.isPresent()) {
                                 if(!detectedNewFuel) {
